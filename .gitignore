@@ -1,0 +1,10 @@
+/_build/
+/cover/
+/deps/
+/doc/
+/.fetch
+erl_crash.dump
+*.ez
+excellent_migrations_missing_index-*.tar
+/tmp/
+.DS_Store
