@@ -177,5 +177,45 @@ defmodule ExcellentMigrationsMissingIndex.IndexCatalogTest do
       assert IndexCatalog.covered?(catalog, "networks", ["name"])
       refute IndexCatalog.covered?(catalog, "networks", ["code"])
     end
+
+    test "treats non-soft-delete partial index WHERE predicates as covering when all predicate columns match" do
+      migration = """
+      defmodule CreateAreaManagers do
+        use Ecto.Migration
+
+        def change do
+          create table(:area_managers) do
+            add :user_id, :string
+            add :active_to, :date
+            add :deleted_at, :utc_datetime
+            add :role, :string
+          end
+
+          create unique_index(:area_managers, [:user_id],
+                   where: "active_to IS NULL",
+                   name: :area_managers_open_idx
+                 )
+
+          create index(:area_managers, [:user_id],
+                   where: "deleted_at IS NULL",
+                   name: :area_managers_live_idx
+                 )
+
+          create index(:area_managers, [:user_id],
+                   where: "deleted_at IS NULL AND active_to IS NULL AND role = 'manager'",
+                   name: :area_managers_open_mgr_idx
+                 )
+        end
+      end
+      """
+
+      catalog = IndexCatalog.apply_source(%{}, migration)
+
+      # Single non-soft-delete predicate matches
+      assert IndexCatalog.covered?(catalog, "area_managers", ["active_to"])
+      # Soft-delete-only predicate (`deleted_at IS NULL`) must NOT mask other unindexed columns
+      refute IndexCatalog.covered?(catalog, "area_managers", ["role", "deleted_at"])
+      refute IndexCatalog.covered?(catalog, "area_managers", ["role"])
+    end
   end
 end

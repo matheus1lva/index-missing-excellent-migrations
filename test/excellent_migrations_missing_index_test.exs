@@ -175,6 +175,113 @@ defmodule ExcellentMigrationsMissingIndexTest do
       assert ExcellentMigrationsMissingIndex.detect(source, catalog, registry, skip_checks: [:missing_index_for_query]) ==
                []
     end
+
+    test "propagates local query bindings into composed from/2 and pipe refinements", %{
+      catalog: catalog,
+      registry: registry
+    } do
+      source = """
+      defmodule MyApp.WidgetQueries do
+        import Ecto.Query
+        alias MyApp.{Repo, Widget}
+
+        def lookup_active(sku, facility_id) do
+          base = from(w in Widget, where: w.sku == ^sku and w.status == "active")
+
+          query =
+            case facility_id do
+              id when is_binary(id) -> from(w in base, where: w.facility_id == ^id, limit: 1)
+              _ -> from(w in base, where: false, limit: 1)
+            end
+
+          Repo.one(query)
+        end
+
+        def lookup_pipe_refined(sku, facility_id) do
+          base = from(w in Widget, where: w.sku == ^sku)
+          base |> where([w], w.facility_id == ^facility_id) |> Repo.all()
+        end
+
+        def lookup_still_unindexed(sku, status) do
+          base = from(w in Widget, where: w.sku == ^sku)
+          from(w in base, where: w.status == ^status) |> Repo.all()
+        end
+
+        def lookup_unrefined(sku) do
+          base = from(w in Widget, where: w.sku == ^sku)
+          Repo.all(base)
+        end
+      end
+      """
+
+      findings = ExcellentMigrationsMissingIndex.detect(source, catalog, registry)
+      assert length(findings) == 2
+      assert Enum.map(findings, & &1.columns) == [["sku", "status"], ["sku"]]
+    end
+
+    test "ignores Repo.preload / Ecto.Query.preload queries and private preload-only helpers", %{
+      catalog: catalog,
+      registry: registry
+    } do
+      source = """
+      defmodule MyApp.WidgetPreloads do
+        import Ecto.Query
+        alias MyApp.{Repo, Widget}
+
+        def preload_via_helper(parents), do: Repo.preload(parents, widgets: active_query())
+
+        def preload_inline(parents) do
+          Repo.preload(parents, widgets: from(w in Widget, where: w.status == "active"))
+        end
+
+        def preload_still_checks_first_arg(sku) do
+          from(w in Widget, where: w.sku == ^sku)
+          |> Repo.all()
+          |> Repo.preload(:other)
+        end
+
+        defp active_query do
+          from(w in Widget, where: w.status == "active")
+        end
+      end
+      """
+
+      assert [finding] = ExcellentMigrationsMissingIndex.detect(source, catalog, registry)
+      assert finding.columns == ["sku"]
+    end
+
+    test "ignores on_conflict queries, EXCLUDED fragments, and private on_conflict-only helpers", %{
+      catalog: catalog,
+      registry: registry
+    } do
+      source = """
+      defmodule MyApp.WidgetUpserts do
+        import Ecto.Query
+        alias MyApp.{Repo, Widget}
+
+        def upsert_with_helper(changeset) do
+          Repo.insert(changeset, on_conflict: replace_if_newer(), conflict_target: [:facility_id])
+        end
+
+        def upsert_inline(changeset) do
+          Repo.insert(changeset,
+            on_conflict: from(w in Widget, where: w.status == "pending", update: [set: [status: "active"]]),
+            conflict_target: [:facility_id]
+          )
+        end
+
+        def public_excluded_helper do
+          from(w in Widget, where: fragment("EXCLUDED.sku = ?", w.sku))
+        end
+
+        defp replace_if_newer do
+          from(w in Widget, where: w.status == "pending", update: [set: [status: "active"]])
+        end
+      end
+      """
+
+      assert ExcellentMigrationsMissingIndex.detect(source, catalog, registry) == []
+    end
   end
 
   describe "check_project/1" do

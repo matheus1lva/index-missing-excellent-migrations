@@ -9,6 +9,7 @@ defmodule ExcellentMigrationsMissingIndex.IndexCatalog do
 
   @type index_entry :: %{
           columns: [String.t()],
+          where_columns: [String.t()],
           name: String.t() | nil,
           unique: boolean(),
           partial: boolean(),
@@ -21,8 +22,10 @@ defmodule ExcellentMigrationsMissingIndex.IndexCatalog do
   @drop_ops [:drop, :drop_if_exists]
   @index_types [:index, :unique_index]
 
-  @create_index_regex ~r/CREATE\s+(UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?:"?([a-zA-Z0-9_]+)"?\s+)?ON\s+(?:[a-zA-Z0-9_]+\.)?"?([a-zA-Z0-9_]+)"?\s+(?:USING\s+[a-zA-Z0-9_]+\s+)?\(([^;]+?)\)(?:\s+INCLUDE|\s+WITH|\s+TABLESPACE|\s+WHERE|\s*;|\s*$)/is
+  @create_index_regex ~r/CREATE\s+(UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?:"?([a-zA-Z0-9_]+)"?\s+)?ON\s+(?:[a-zA-Z0-9_]+\.)?"?([a-zA-Z0-9_]+)"?\s+(?:USING\s+[a-zA-Z0-9_]+\s+)?\(([^;]+?)\)(?:\s+INCLUDE\s*\([^)]*\))?(?:\s+WITH\s*\([^)]*\))?(?:\s+TABLESPACE\s+\S+)?(?:\s+WHERE\s+([^;]+?))?(?:\s*;|\s*$)/is
   @drop_index_regex ~r/DROP\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?(?:[a-zA-Z0-9_]+\.)?"?([a-zA-Z0-9_]+)"?/i
+  @where_column_regex ~r/\b"?([a-zA-Z_][a-zA-Z0-9_]*)"?\s+(?:IS\s+(?:NOT\s+)?NULL|=|!=|<>|IN\s*\()/i
+  @sql_keywords MapSet.new(["and", "or", "not", "null", "true", "false", "is", "in", "deleted_at"])
 
   @doc """
   Builds an index catalog from all migration files matching `migrations_glob`.
@@ -64,18 +67,34 @@ defmodule ExcellentMigrationsMissingIndex.IndexCatalog do
 
   @doc """
   Returns true if at least one column in `filter_columns` is the leading column
-  of an active index on `table`.
+  of an active index on `table`, or if a partial index's non-soft-delete `WHERE`
+  predicate columns are all present in `filter_columns`.
   """
   @spec covered?(t(), String.t(), [String.t()]) :: boolean()
   def covered?(catalog, table, filter_columns) when is_binary(table) and is_list(filter_columns) do
-    leading_columns =
-      catalog
-      |> indexes_for(table)
-      |> Enum.map(&leading_column/1)
-      |> Enum.reject(&is_nil/1)
-      |> MapSet.new()
+    entries = indexes_for(catalog, table)
+    filter_set = MapSet.new(filter_columns)
 
-    Enum.any?(filter_columns, &MapSet.member?(leading_columns, &1))
+    leading_covered?(entries, filter_set) or partial_predicate_covered?(entries, filter_set)
+  end
+
+  defp leading_covered?(entries, filter_set) do
+    Enum.any?(entries, fn entry ->
+      case leading_column(entry) do
+        nil -> false
+        col -> MapSet.member?(filter_set, col)
+      end
+    end)
+  end
+
+  defp partial_predicate_covered?(entries, filter_set) do
+    Enum.any?(entries, fn
+      %{where_columns: [_ | _] = where_cols} ->
+        Enum.all?(where_cols, &MapSet.member?(filter_set, &1))
+
+      _ ->
+        false
+    end)
   end
 
   defp leading_column(%{columns: [first | _]}), do: first
@@ -135,6 +154,7 @@ defmodule ExcellentMigrationsMissingIndex.IndexCatalog do
     Enum.reduce(pk_columns, catalog, fn col, acc ->
       add_index(acc, table, %{
         columns: [col],
+        where_columns: [],
         name: "#{table}_pkey",
         unique: true,
         partial: false,
@@ -177,8 +197,11 @@ defmodule ExcellentMigrationsMissingIndex.IndexCatalog do
        when op in @create_ops and idx_type in @index_types do
     case parse_index_args(args) do
       {:ok, table, columns, opts} ->
+        where_clause = Keyword.get(opts, :where)
+
         entry = %{
           columns: columns,
+          where_columns: extract_where_columns(where_clause),
           name: extract_opt_name(opts),
           unique: idx_type == :unique_index or Keyword.get(opts, :unique, false) == true,
           partial: Keyword.has_key?(opts, :where),
@@ -326,13 +349,15 @@ defmodule ExcellentMigrationsMissingIndex.IndexCatalog do
     name = Enum.at(match, 2)
     table = Enum.at(match, 3)
     cols = match |> Enum.at(4, "") |> split_sql_columns()
+    where_clause = Enum.at(match, 5)
 
     if cols != [] do
       entry = %{
         columns: cols,
+        where_columns: extract_where_columns(where_clause),
         name: if(name == "", do: nil, else: name),
         unique: unique?,
-        partial: Regex.match?(~r/\bWHERE\b/i, sql),
+        partial: (is_binary(where_clause) and String.trim(where_clause) != "") or Regex.match?(~r/\bWHERE\b/i, sql),
         source: :raw_sql
       }
 
@@ -341,6 +366,16 @@ defmodule ExcellentMigrationsMissingIndex.IndexCatalog do
       catalog
     end
   end
+
+  defp extract_where_columns(where_clause) when is_binary(where_clause) do
+    @where_column_regex
+    |> Regex.scan(where_clause)
+    |> Enum.map(&Enum.at(&1, 1))
+    |> Enum.reject(&MapSet.member?(@sql_keywords, String.downcase(&1)))
+    |> Enum.uniq()
+  end
+
+  defp extract_where_columns(_), do: []
 
   defp split_sql_columns(raw_cols) do
     raw_cols
