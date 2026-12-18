@@ -2,7 +2,7 @@ defmodule ExcellentMigrationsMissingIndex.MixProject do
   use Mix.Project
 
   @version "0.1.0"
-  @source_url "https://github.com/stordco/excellent_migrations_missing_index"
+  @source_url "https://github.com/matheus1lva/index-missing-excellent-migrations"
 
   def project do
     [
