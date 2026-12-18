@@ -337,6 +337,7 @@ defmodule ExcellentMigrationsMissingIndexTest do
 
       assert [issue] = issues
       assert issue.line_no == 6
+      assert issue.exit_status == 0
       assert issue.message =~ "widgets"
       assert issue.message =~ ":sku"
     end

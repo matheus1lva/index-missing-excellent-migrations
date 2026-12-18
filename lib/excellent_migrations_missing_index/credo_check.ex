@@ -14,6 +14,7 @@ if Code.ensure_loaded?(Credo.Check) do
       id: "EMMI001",
       base_priority: :high,
       category: :warning,
+      exit_status: 0,
       param_defaults: [
         migrations_glob: "priv/repo/migrations/*.exs",
         source_glob: "lib/**/*.ex",
